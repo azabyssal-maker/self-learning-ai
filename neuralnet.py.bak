@@ -1,0 +1,408 @@
+"""
+============================================
+  自学习神经网络 - Self-Learning Neural Network
+  纯手写，不用 TensorFlow/PyTorch
+============================================
+"""
+
+import numpy as np
+import json
+import os
+
+# ===========================================
+#  激活函数
+# ===========================================
+class ActivationFunctions:
+    @staticmethod
+    def sigmoid(x):
+        return 1 / (1 + np.exp(-np.clip(x, -500, 500)))
+    
+    @staticmethod
+    def sigmoid_derivative(x):
+        s = ActivationFunctions.sigmoid(x)
+        return s * (1 - s)
+    
+    @staticmethod
+    def relu(x):
+        return np.maximum(0, x)
+    
+    @staticmethod
+    def relu_derivative(x):
+        return (x > 0).astype(float)
+    
+    @staticmethod
+    def tanh(x):
+        return np.tanh(x)
+    
+    @staticmethod
+    def tanh_derivative(x):
+        return 1 - np.tanh(x) ** 2
+    
+    @staticmethod
+    def softmax(x):
+        exp_x = np.exp(x - np.max(x, axis=1, keepdims=True))
+        return exp_x / np.sum(exp_x, axis=1, keepdims=True)
+    
+    @staticmethod
+    def linear(x):
+        return x
+    
+    @staticmethod
+    def linear_derivative(x):
+        return np.ones_like(x)
+
+    # 获取激活函数对
+    @classmethod
+    def get(cls, name):
+        return {
+            'sigmoid': (cls.sigmoid, cls.sigmoid_derivative),
+            'relu': (cls.relu, cls.relu_derivative),
+            'tanh': (cls.tanh, cls.tanh_derivative),
+            'softmax': (cls.softmax, cls.linear_derivative),  # softmax + cross-entropy
+            'linear': (cls.linear, cls.linear_derivative),
+        }.get(name.lower(), (cls.sigmoid, cls.sigmoid_derivative))
+
+
+# ===========================================
+#  损失函数
+# ===========================================
+class LossFunctions:
+    @staticmethod
+    def mse(y_true, y_pred):
+        return np.mean((y_true - y_pred) ** 2)
+    
+    @staticmethod
+    def mse_derivative(y_true, y_pred):
+        return 2 * (y_pred - y_true) / y_true.shape[0]
+    
+    @staticmethod
+    def cross_entropy(y_true, y_pred):
+        epsilon = 1e-12
+        y_pred = np.clip(y_pred, epsilon, 1 - epsilon)
+        return -np.mean(np.sum(y_true * np.log(y_pred), axis=1))
+    
+    @staticmethod
+    def cross_entropy_derivative(y_true, y_pred):
+        return y_pred - y_true  # 配合 softmax
+    
+    @classmethod
+    def get(cls, name):
+        return {
+            'mse': (cls.mse, cls.mse_derivative),
+            'cross_entropy': (cls.cross_entropy, cls.cross_entropy_derivative),
+        }.get(name.lower(), (cls.mse, cls.mse_derivative))
+
+
+# ===========================================
+#  神经网络层
+# ===========================================
+class DenseLayer:
+    def __init__(self, input_size, output_size, activation='relu'):
+        # He 初始化（ReLU）或 Xavier 初始化（sigmoid/tanh）
+        if activation.lower() in ('relu',):
+            limit = np.sqrt(2 / input_size)
+        else:
+            limit = np.sqrt(1 / input_size)
+        
+        self.weights = np.random.uniform(-limit, limit, (input_size, output_size))
+        self.biases = np.zeros((1, output_size))
+        self.activation, self.activation_derivative = ActivationFunctions.get(activation)
+        self.activation_name = activation
+        
+        # 缓存用于反向传播
+        self.input = None
+        self.z = None
+        self.output = None
+        self.dW = None
+        self.db = None
+        
+        # Adam 优化器状态
+        self.mW = np.zeros_like(self.weights)
+        self.vW = np.zeros_like(self.weights)
+        self.mb = np.zeros_like(self.biases)
+        self.vb = np.zeros_like(self.biases)
+        self.t = 0
+    
+    def forward(self, x):
+        self.input = x
+        self.z = np.dot(x, self.weights) + self.biases
+        self.output = self.activation(self.z)
+        return self.output
+    
+    def backward(self, grad_output, learning_rate=0.01, optimizer='sgd'):
+        # 计算激活函数的梯度
+        if self.activation_name == 'softmax':
+            # softmax 梯度已在 loss 中处理
+            grad = grad_output
+        else:
+            grad = grad_output * self.activation_derivative(self.z)
+        
+        # 计算权重梯度
+        self.dW = np.dot(self.input.T, grad)
+        self.db = np.sum(grad, axis=0, keepdims=True)
+        
+        # 计算输入梯度（传给上一层）
+        grad_input = np.dot(grad, self.weights.T)
+        
+        # 更新参数
+        if optimizer == 'adam':
+            self._adam_update(learning_rate)
+        else:
+            self._sgd_update(learning_rate)
+        
+        return grad_input
+    
+    def _sgd_update(self, lr):
+        self.weights -= lr * self.dW
+        self.biases -= lr * self.db
+    
+    def _adam_update(self, lr, beta1=0.9, beta2=0.999, epsilon=1e-8):
+        self.t += 1
+        self.mW = beta1 * self.mW + (1 - beta1) * self.dW
+        self.vW = beta2 * self.vW + (1 - beta2) * (self.dW ** 2)
+        self.mb = beta1 * self.mb + (1 - beta1) * self.db
+        self.vb = beta2 * self.vb + (1 - beta2) * (self.db ** 2)
+        
+        mW_hat = self.mW / (1 - beta1 ** self.t)
+        vW_hat = self.vW / (1 - beta2 ** self.t)
+        mb_hat = self.mb / (1 - beta1 ** self.t)
+        vb_hat = self.vb / (1 - beta2 ** self.t)
+        
+        self.weights -= lr * mW_hat / (np.sqrt(vW_hat) + epsilon)
+        self.biases -= lr * mb_hat / (np.sqrt(vb_hat) + epsilon)
+
+
+# ===========================================
+#  神经网络完整模型
+# ===========================================
+class NeuralNetwork:
+    def __init__(self, name="MyAI"):
+        self.name = name
+        self.layers = []
+        self.loss_function, self.loss_derivative = LossFunctions.get('mse')
+        self.loss_name = 'mse'
+        self.history = {'loss': [], 'accuracy': []}
+    
+    def add_layer(self, input_size, output_size, activation='relu'):
+        self.layers.append(DenseLayer(input_size, output_size, activation))
+    
+    def set_loss(self, name):
+        self.loss_function, self.loss_derivative = LossFunctions.get(name)
+        self.loss_name = name
+    
+    def forward(self, x):
+        output = x
+        for layer in self.layers:
+            output = layer.forward(output)
+        return output
+    
+    def predict(self, x):
+        x = np.array(x, dtype=float)
+        if x.ndim == 1:
+            x = x.reshape(1, -1)
+        return self.forward(x)
+    
+    def train(self, x_train, y_train, epochs=1000, learning_rate=0.01,
+              batch_size=None, optimizer='sgd', verbose=True, x_test=None, y_test=None):
+        """
+        训练神经网络
+        x_train: 训练数据 (samples, features)
+        y_train: 训练标签 (samples, output_size)
+        """
+        x_train = np.array(x_train, dtype=float)
+        y_train = np.array(y_train, dtype=float)
+        
+        if x_test is not None:
+            x_test = np.array(x_test, dtype=float)
+            y_test = np.array(y_test, dtype=float)
+        
+        n_samples = x_train.shape[0]
+        if batch_size is None:
+            batch_size = n_samples
+        
+        for epoch in range(epochs):
+            # 打乱数据
+            indices = np.random.permutation(n_samples)
+            x_shuffled = x_train[indices]
+            y_shuffled = y_train[indices]
+            
+            epoch_loss = 0
+            n_batches = 0
+            
+            # 分批训练
+            for start in range(0, n_samples, batch_size):
+                end = min(start + batch_size, n_samples)
+                x_batch = x_shuffled[start:end]
+                y_batch = y_shuffled[start:end]
+                
+                # 前向传播
+                output = self.forward(x_batch)
+                
+                # 计算损失
+                loss = self.loss_function(y_batch, output)
+                epoch_loss += loss
+                n_batches += 1
+                
+                # 反向传播
+                grad = self.loss_derivative(y_batch, output)
+                for layer in reversed(self.layers):
+                    grad = layer.backward(grad, learning_rate, optimizer)
+            
+            avg_loss = epoch_loss / n_batches
+            self.history['loss'].append(avg_loss)
+            
+            # 计算准确率
+            if x_test is not None:
+                train_acc = self.accuracy(x_train, y_train)
+                test_acc = self.accuracy(x_test, y_test)
+                self.history['accuracy'].append(test_acc)
+                if verbose and (epoch % max(1, epochs // 20) == 0 or epoch == epochs - 1):
+                    print(f"Epoch {epoch+1}/{epochs} | Loss: {avg_loss:.6f} | Train Acc: {train_acc:.2%} | Test Acc: {test_acc:.2%}")
+            else:
+                if verbose and (epoch % max(1, epochs // 20) == 0 or epoch == epochs - 1):
+                    print(f"Epoch {epoch+1}/{epochs} | Loss: {avg_loss:.6f}")
+    
+    def accuracy(self, x, y):
+        """计算分类准确率"""
+        pred = self.predict(x)
+        # 对分类问题：取最大值索引作为预测类别
+        if pred.shape[1] > 1:
+            pred_class = np.argmax(pred, axis=1)
+            true_class = np.argmax(y, axis=1)
+            return np.mean(pred_class == true_class)
+        else:
+            # 二分类
+            pred_binary = (pred > 0.5).astype(int)
+            return np.mean(pred_binary == y)
+    
+    def save(self, filepath):
+        """保存模型到文件"""
+        data = {
+            'name': self.name,
+            'loss_name': self.loss_name,
+            'history': self.history,
+            'layers': []
+        }
+        for layer in self.layers:
+            data['layers'].append({
+                'weights': layer.weights.tolist(),
+                'biases': layer.biases.tolist(),
+                'activation': layer.activation_name,
+                'input_size': layer.weights.shape[0],
+                'output_size': layer.weights.shape[1],
+            })
+        with open(filepath, 'w') as f:
+            json.dump(data, f, indent=2)
+        print(f"✅ 模型已保存到 {filepath}")
+    
+    def load(self, filepath):
+        """从文件加载模型"""
+        with open(filepath, 'r') as f:
+            data = json.load(f)
+        self.name = data['name']
+        self.loss_name = data['loss_name']
+        self.history = data['history']
+        self.layers = []
+        for layer_data in data['layers']:
+            layer = DenseLayer(
+                layer_data['input_size'],
+                layer_data['output_size'],
+                layer_data['activation']
+            )
+            layer.weights = np.array(layer_data['weights'])
+            layer.biases = np.array(layer_data['biases'])
+            self.layers.append(layer)
+        self.set_loss(self.loss_name)
+        print(f"✅ 模型已从 {filepath} 加载")
+    
+    def summary(self):
+        """打印模型结构"""
+        print(f"\n{'='*50}")
+        print(f"  模型: {self.name}")
+        print(f"{'='*50}")
+        print(f"{'层':<10} {'输入':<10} {'输出':<10} {'激活':<12}")
+        print(f"{'-'*42}")
+        for i, layer in enumerate(self.layers):
+            inp = layer.weights.shape[0]
+            out = layer.weights.shape[1]
+            print(f"{i+1:<10} {inp:<10} {out:<10} {layer.activation_name:<12}")
+        print(f"{'-'*42}")
+        print(f"  损失函数: {self.loss_name}")
+        print(f"  训练数据: {len(self.history['loss'])} epochs")
+        print(f"{'='*50}\n")
+
+
+# ===========================================
+#  自学习能力
+# ===========================================
+class SelfLearningAI:
+    """
+    自学习AI包装器，让神经网络具备持续学习能力
+    """
+    def __init__(self, input_size, output_size):
+        self.input_size = input_size
+        self.output_size = output_size
+        self.brain = NeuralNetwork("Self-Learning AI")
+        self.memory = []  # 经验回放
+        self.memory_limit = 10000
+    
+    def build_brain(self, hidden_layers=None):
+        """构建神经网络结构"""
+        if hidden_layers is None:
+            hidden_layers = [16, 16]
+        
+        prev = self.input_size
+        for h in hidden_layers:
+            self.brain.add_layer(prev, h, 'relu')
+            prev = h
+        self.brain.add_layer(prev, self.output_size, 'sigmoid')
+        self.brain.set_loss('mse')
+    
+    def remember(self, state, action, reward, next_state, done):
+        """
+        存储经验 (state, action, reward, next_state, done)
+        """
+        self.memory.append((state, action, reward, next_state, done))
+        if len(self.memory) > self.memory_limit:
+            self.memory.pop(0)
+    
+    def replay(self, batch_size=32, epochs=5, learning_rate=0.01):
+        """
+        经验回放：从记忆中随机抽取样本学习
+        """
+        if len(self.memory) < batch_size:
+            return
+        
+        batch = np.random.choice(len(self.memory), batch_size, replace=False)
+        x_train = []
+        y_train = []
+        
+        for idx in batch:
+            state, action, reward, next_state, done = self.memory[idx]
+            target = self.brain.predict(state)[0]
+            
+            if done:
+                target[action] = reward
+            else:
+                # Q-learning: target = reward + gamma * max(Q(next_state))
+                gamma = 0.9
+                next_q = self.brain.predict(next_state)[0]
+                target[action] = reward + gamma * np.max(next_q)
+            
+            x_train.append(state)
+            y_train.append(target)
+        
+        self.brain.train(np.array(x_train), np.array(y_train),
+                        epochs=epochs, learning_rate=learning_rate,
+                        verbose=False)
+    
+    def think(self, state):
+        """根据当前状态做出决策"""
+        output = self.brain.predict(state)[0]
+        return np.argmax(output), output
+    
+    def save(self, filepath):
+        self.brain.save(filepath)
+    
+    def load(self, filepath):
+        self.brain.load(filepath)
